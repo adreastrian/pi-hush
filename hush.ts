@@ -8,7 +8,7 @@ const hidden: Component = { render: () => [], invalidate() {} };
 const summaryEntry = "reply-first-activity";
 
 const modes = [
-  { value: "grouped", label: "Grouped", description: "Show a collapsed activity row" },
+  { value: "grouped", label: "Grouped", description: "Show collapsed activity rows" },
   { value: "zen", label: "Zen", description: "Hide activity until expanded" },
 ] as const;
 type Mode = (typeof modes)[number]["value"];
@@ -50,21 +50,48 @@ function readMode(path: string): Mode {
   throw new Error(`${path}: mode must be "grouped" or "zen"`);
 }
 
-function summarize(actions: Map<string, Action>): Summary {
-  const parents = new Set([...actions.values()].map((action) => action.parent));
-  let total = 0;
-  let failed = 0;
-  for (const [id, action] of actions) {
-    // Count reads and commands inside codemode instead of counting the wrapper too.
-    if (parents.has(id) && !action.failed) continue;
-    total++;
-    if (action.failed) failed++;
+function summarizeStretches(session: ExtensionContext["sessionManager"], actions: Map<string, Action>) {
+  const entries = [];
+  for (let entry = session.getLeafEntry(); entry; entry = entry.parentId ? session.getEntry(entry.parentId) : undefined) {
+    if (entry.type === "custom" && entry.customType === summaryEntry) break;
+    if (entry.type === "message") entries.push(entry.message);
   }
-  return {
-    total,
-    failed,
-    toolCallIds: [...actions].filter(([, action]) => !action.parent).map(([id]) => id),
-  };
+
+  const summaries: (Summary & { toolCallIds: string[] })[] = [];
+  const byToolCall = new Map<string, (typeof summaries)[number]>();
+  let stretch: (typeof summaries)[number] | undefined;
+  for (const message of entries.reverse()) {
+    if (message.role === "user") stretch = undefined;
+    if (message.role !== "assistant") continue;
+    // Pi renders all prose in an assistant message before that message's tool calls.
+    if (message.content.some((block) => block.type === "text" && block.text.trim())) stretch = undefined;
+    for (const block of message.content) {
+      if (block.type !== "toolCall" || !actions.has(block.id)) continue;
+      if (!stretch) {
+        stretch = { total: 0, failed: 0, toolCallIds: [] };
+        summaries.push(stretch);
+      }
+      stretch.toolCallIds.push(block.id);
+      byToolCall.set(block.id, stretch);
+    }
+  }
+
+  const parents = new Set([...actions.values()].map((action) => action.parent));
+  for (const [id, action] of actions) {
+    // Count calls inside codemode in their parent's stretch, without double-counting the wrapper.
+    if (parents.has(id) && !action.failed) continue;
+    let root = id;
+    let parent = action.parent;
+    while (parent) {
+      root = parent;
+      parent = actions.get(root)?.parent;
+    }
+    const summary = byToolCall.get(root);
+    if (!summary) continue;
+    summary.total++;
+    if (action.failed) summary.failed++;
+  }
+  return summaries.filter(({ total }) => total > 0);
 }
 
 export default function (pi: ExtensionAPI) {
@@ -72,7 +99,7 @@ export default function (pi: ExtensionAPI) {
   const mode = readMode(path);
   const actions = new Map<string, Action>();
   const overrides = new Map<string, boolean>();
-  const rows = new Map<string, { order: number; invalidate: () => void }>();
+  const rowInvalidators = new Map<string, () => void>();
   const groups = new Map<string, Group>();
   let getGlobalExpansion: (() => boolean) | undefined;
   let lastGlobalExpansion = false;
@@ -87,7 +114,7 @@ export default function (pi: ExtensionAPI) {
     const anchor = ids[0];
     if (!anchor) return;
     groups.set(anchor, { summary, ids });
-    rows.get(anchor)?.invalidate();
+    rowInvalidators.get(anchor)?.();
   };
 
   const indexGroups = (session: ExtensionContext["sessionManager"]) => {
@@ -114,7 +141,7 @@ export default function (pi: ExtensionAPI) {
         legacyIds = [];
       }
     }
-    for (const id of oldAnchors) if (!groups.has(id)) rows.get(id)?.invalidate();
+    for (const id of oldAnchors) if (!groups.has(id)) rowInvalidators.get(id)?.();
   };
 
   pi.registerFlag("hush-zen", {
@@ -193,12 +220,12 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("agent_settled", (_event, ctx) => {
     if (ctx.mode !== "tui" || !actions.size) return;
-    const summary = summarize(actions);
+    const summaries = summarizeStretches(ctx.sessionManager, actions);
     actions.clear();
-    const ids = (summary.toolCallIds ?? []).sort((left, right) =>
-      (rows.get(left)?.order ?? Infinity) - (rows.get(right)?.order ?? Infinity));
-    addGroup(summary, ids);
-    pi.appendEntry(summaryEntry, summary);
+    for (const summary of summaries) {
+      addGroup(summary, summary.toolCallIds);
+      pi.appendEntry(summaryEntry, summary);
+    }
   });
 
   const groupHeader = ({ summary, ids }: Group, expanded: boolean, hint: string, theme: Theme, padding: number) => {
@@ -209,7 +236,7 @@ export default function (pi: ExtensionAPI) {
     return new MouseRegion(new Text(`${line}${suffix}`, padding, 0), (event) => {
       if (event.type !== "click" || event.button !== "left") return undefined;
       for (const id of ids) overrides.set(id, !expanded);
-      for (const id of ids) rows.get(id)?.invalidate();
+      for (const id of ids) rowInvalidators.get(id)?.();
       return { handled: true };
     });
   };
@@ -230,7 +257,7 @@ export default function (pi: ExtensionAPI) {
       renderShell: "self",
       renderCall(args, theme, ctx) {
         syncGlobalExpansion();
-        rows.set(ctx.toolCallId, { order: rows.get(ctx.toolCallId)?.order ?? rows.size, invalidate: ctx.invalidate });
+        rowInvalidators.set(ctx.toolCallId, ctx.invalidate);
         const expanded = overrides.get(ctx.toolCallId) ?? ctx.expanded;
         let tool = hidden;
         if (expanded) {
